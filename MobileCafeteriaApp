@@ -5,10 +5,16 @@ import java.util.Date;
 import javax.swing.JLabel;
 
 class DBConfig {
+    static final String SERVER_URL = System.getenv().getOrDefault("DB_SERVER_URL",
+            "jdbc:mysql://localhost:3306/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
     static final String URL = System.getenv().getOrDefault("DB_URL",
-            "jdbc:mysql://localhost:3306/school_cafeteria?useSSL=false&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
+            "jdbc:mysql://localhost:3306/school_cafeteria?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
     static final String USER = System.getenv().getOrDefault("DB_USER", "root");
-    static final String PASSWORD = System.getenv().getOrDefault("DB_PASSWORD", "5129");
+    static final String PASSWORD = System.getenv().getOrDefault("DB_PASSWORD", "1234");
+
+    static Connection getServerConnection() throws SQLException {
+        return DriverManager.getConnection(SERVER_URL, USER, PASSWORD);
+    }
 
     static Connection getConnection() throws SQLException {
         return DriverManager.getConnection(URL, USER, PASSWORD);
@@ -108,8 +114,10 @@ class OrderSummary {
 }
 
 class CafeteriaRepository {
-    // DB 연결 실패 시에도 고객-직원 앱 간 실시간 연동을 보장하는 공유 메모리 저장소
     private static boolean offlineMode = false;
+    private static boolean schemaInitialized = false;
+    private static String lastDbError = "";
+
     private static final List<CafeteriaData> MEMORY_CAFETERIAS = new ArrayList<>();
     private static final List<OrderSummary> MEMORY_ORDERS = new ArrayList<>();
     private static int memoryOrderSeq = 1;
@@ -118,6 +126,7 @@ class CafeteriaRepository {
 
     static {
         initMemoryData();
+        ensureDatabaseReady();
     }
 
     private static synchronized void initMemoryData() {
@@ -148,11 +157,161 @@ class CafeteriaRepository {
         MEMORY_CAFETERIAS.add(teacherHall);
     }
 
+    // MySQL 서버 접속 후 DB, 테이블, 뷰, 트리거, 기본 메뉴 자동 생성
+    public static synchronized void ensureDatabaseReady() {
+        if (schemaInitialized) return;
+        try {
+            Class.forName("com.mysql.cj.jdbc.Driver");
+            try (Connection serverCon = DBConfig.getServerConnection();
+                 Statement st = serverCon.createStatement()) {
+                st.executeUpdate("CREATE DATABASE IF NOT EXISTS school_cafeteria DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            }
+
+            try (Connection con = DBConfig.getConnection();
+                 Statement st = con.createStatement()) {
+
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS cafeteria (" +
+                        "cafeteria_id INT AUTO_INCREMENT PRIMARY KEY, " +
+                        "cafeteria_name VARCHAR(50) NOT NULL UNIQUE)");
+
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS menu_category (" +
+                        "category_id INT AUTO_INCREMENT PRIMARY KEY, " +
+                        "category_name VARCHAR(30) NOT NULL UNIQUE)");
+
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS menu_item (" +
+                        "menu_id INT AUTO_INCREMENT PRIMARY KEY, " +
+                        "cafeteria_id INT NOT NULL, " +
+                        "category_id INT NOT NULL, " +
+                        "menu_name VARCHAR(100) NOT NULL, " +
+                        "price INT NOT NULL, " +
+                        "cooking_minutes INT NOT NULL DEFAULT 5, " +
+                        "is_active TINYINT(1) NOT NULL DEFAULT 1, " +
+                        "FOREIGN KEY (cafeteria_id) REFERENCES cafeteria(cafeteria_id), " +
+                        "FOREIGN KEY (category_id) REFERENCES menu_category(category_id))");
+
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS food_order (" +
+                        "order_id INT AUTO_INCREMENT PRIMARY KEY, " +
+                        "cafeteria_id INT NOT NULL, " +
+                        "ticket_number INT NOT NULL DEFAULT 101, " +
+                        "total_amount INT NOT NULL, " +
+                        "payment_method VARCHAR(60) NOT NULL, " +
+                        "order_status ENUM('WAITING', 'CALLED', 'COMPLETED') NOT NULL DEFAULT 'WAITING', " +
+                        "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+                        "called_at TIMESTAMP NULL DEFAULT NULL, " +
+                        "FOREIGN KEY (cafeteria_id) REFERENCES cafeteria(cafeteria_id))");
+
+                st.executeUpdate("CREATE TABLE IF NOT EXISTS food_order_item (" +
+                        "order_item_id INT AUTO_INCREMENT PRIMARY KEY, " +
+                        "order_id INT NOT NULL, " +
+                        "menu_id INT NOT NULL, " +
+                        "quantity INT NOT NULL, " +
+                        "unit_price INT NOT NULL, " +
+                        "FOREIGN KEY (order_id) REFERENCES food_order(order_id) ON DELETE CASCADE, " +
+                        "FOREIGN KEY (menu_id) REFERENCES menu_item(menu_id))");
+
+                st.executeUpdate("CREATE OR REPLACE VIEW menu_view AS " +
+                        "SELECT m.menu_id, m.cafeteria_id, m.menu_name, c.category_name, " +
+                        "m.price, m.cooking_minutes, m.is_active " +
+                        "FROM menu_item m JOIN menu_category c ON m.category_id = c.category_id");
+
+                st.executeUpdate("DROP TRIGGER IF EXISTS trg_food_order_ticket");
+                st.executeUpdate("CREATE TRIGGER trg_food_order_ticket BEFORE INSERT ON food_order FOR EACH ROW " +
+                        "BEGIN " +
+                        "  DECLARE next_ticket INT; " +
+                        "  SELECT COALESCE(MAX(ticket_number), 100) + 1 INTO next_ticket " +
+                        "  FROM food_order WHERE cafeteria_id = NEW.cafeteria_id AND DATE(created_at) = CURDATE(); " +
+                        "  SET NEW.ticket_number = next_ticket; " +
+                        "END");
+
+                // 초기 식당 및 메뉴가 비어있으면 기본 데이터 삽입
+                try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM cafeteria")) {
+                    if (rs.next() && rs.getInt(1) == 0) {
+                        seedInitialDatabaseData(con);
+                    }
+                }
+            }
+
+            offlineMode = false;
+            schemaInitialized = true;
+            lastDbError = "";
+        } catch (Exception e) {
+            offlineMode = true;
+            lastDbError = e.getMessage();
+            System.err.println("[DB 연결 실패 - 로컬 동기화 모드로 전환] " + e.getMessage());
+        }
+    }
+
+    private static void seedInitialDatabaseData(Connection con) throws SQLException {
+        String[] cafNames = {"학생회관 식당", "오렌지 식당", "교직원 식당"};
+        Map<String, Integer> cafIds = new HashMap<>();
+        try (PreparedStatement ps = con.prepareStatement(
+                "INSERT INTO cafeteria(cafeteria_name) VALUES(?)", Statement.RETURN_GENERATED_KEYS)) {
+            for (String name : cafNames) {
+                ps.setString(1, name);
+                ps.executeUpdate();
+                try (ResultSet rs = ps.getGeneratedKeys()) {
+                    if (rs.next()) cafIds.put(name, rs.getInt(1));
+                }
+            }
+        }
+
+        String[] cats = {"한식", "양식", "일식", "면류", "정식"};
+        Map<String, Integer> catIds = new HashMap<>();
+        try (PreparedStatement ps = con.prepareStatement(
+                "INSERT INTO menu_category(category_name) VALUES(?)", Statement.RETURN_GENERATED_KEYS)) {
+            for (String cat : cats) {
+                ps.setString(1, cat);
+                ps.executeUpdate();
+                try (ResultSet rs = ps.getGeneratedKeys()) {
+                    if (rs.next()) catIds.put(cat, rs.getInt(1));
+                }
+            }
+        }
+
+        Object[][] items = {
+            {"학생회관 식당", "한식", "김치찌개", 8000, 5},
+            {"학생회관 식당", "한식", "된장찌개", 7000, 5},
+            {"학생회관 식당", "한식", "비빔밥", 9000, 6},
+            {"학생회관 식당", "양식", "파스타", 12000, 8},
+            {"학생회관 식당", "양식", "돈까스", 10000, 7},
+            {"학생회관 식당", "면류", "라면", 4000, 4},
+            {"학생회관 식당", "면류", "우동", 6000, 5},
+            {"오렌지 식당", "한식", "소고기된장찌개", 6500, 5},
+            {"오렌지 식당", "양식", "까르보나라 파스타", 8500, 7},
+            {"오렌지 식당", "일식", "규동(소고기덮밥)", 7500, 5},
+            {"오렌지 식당", "면류", "짜장면", 7000, 6},
+            {"교직원 식당", "정식", "교직원 정식(김치찌개·제육볶음·계란말이·샐러드)", 7500, 6},
+            {"교직원 식당", "한식", "뚝배기불고기", 7500, 5},
+            {"교직원 식당", "일식", "모듬초밥세트", 9000, 6}
+        };
+
+        try (PreparedStatement ps = con.prepareStatement(
+                "INSERT INTO menu_item(cafeteria_id, category_id, menu_name, price, cooking_minutes) VALUES(?,?,?,?,?)")) {
+            for (Object[] row : items) {
+                ps.setInt(1, cafIds.get((String) row[0]));
+                ps.setInt(2, catIds.get((String) row[1]));
+                ps.setString(3, (String) row[2]);
+                ps.setInt(4, (Integer) row[3]);
+                ps.setInt(5, (Integer) row[4]);
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+    }
+
     public boolean isOfflineMode() {
         return offlineMode;
     }
 
+    public String getLastDbError() {
+        return lastDbError;
+    }
+
     public List<CafeteriaData> getCafeterias() {
+        if (offlineMode && !schemaInitialized) {
+            ensureDatabaseReady();
+        }
+
         if (!offlineMode) {
             try {
                 List<CafeteriaData> result = new ArrayList<>();
@@ -191,6 +350,7 @@ class CafeteriaRepository {
                 if (!result.isEmpty()) return result;
             } catch (Exception e) {
                 offlineMode = true;
+                lastDbError = e.getMessage();
             }
         }
         return cloneMemoryCafeterias();
@@ -475,6 +635,10 @@ class CafeteriaRepository {
                     waiting++;
                 }
             }
+        }
+        return new QueueSnapshot(called, waiting);
+    }
+}
         }
         return new QueueSnapshot(called, waiting);
     }
