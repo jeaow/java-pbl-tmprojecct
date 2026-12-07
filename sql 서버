@@ -1,0 +1,76 @@
+CREATE DATABASE IF NOT EXISTS school_cafeteria
+  DEFAULT CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE school_cafeteria;
+
+CREATE TABLE IF NOT EXISTS cafeteria (
+    cafeteria_id INT AUTO_INCREMENT PRIMARY KEY,
+    cafeteria_name VARCHAR(50) NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS menu_category (
+    category_id INT AUTO_INCREMENT PRIMARY KEY,
+    category_name VARCHAR(30) NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS menu_item (
+    menu_id INT AUTO_INCREMENT PRIMARY KEY,
+    cafeteria_id INT NOT NULL,
+    category_id INT NOT NULL,
+    menu_name VARCHAR(100) NOT NULL,
+    price INT NOT NULL,
+    cooking_minutes INT NOT NULL DEFAULT 5,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    FOREIGN KEY (cafeteria_id) REFERENCES cafeteria(cafeteria_id),
+    FOREIGN KEY (category_id) REFERENCES menu_category(category_id)
+);
+
+CREATE TABLE IF NOT EXISTS food_order (
+    order_id INT AUTO_INCREMENT PRIMARY KEY,
+    cafeteria_id INT NOT NULL,
+    ticket_number INT NOT NULL DEFAULT 101,
+    total_amount INT NOT NULL,
+    payment_method VARCHAR(60) NOT NULL,
+    order_status ENUM('WAITING', 'CALLED', 'COMPLETED') NOT NULL DEFAULT 'WAITING',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    called_at TIMESTAMP NULL DEFAULT NULL,
+    FOREIGN KEY (cafeteria_id) REFERENCES cafeteria(cafeteria_id)
+);
+
+CREATE TABLE IF NOT EXISTS food_order_item (
+    order_item_id INT AUTO_INCREMENT PRIMARY KEY,
+    order_id INT NOT NULL,
+    menu_id INT NOT NULL,
+    quantity INT NOT NULL,
+    unit_price INT NOT NULL,
+    FOREIGN KEY (order_id) REFERENCES food_order(order_id) ON DELETE CASCADE,
+    FOREIGN KEY (menu_id) REFERENCES menu_item(menu_id)
+);
+
+CREATE OR REPLACE VIEW menu_view AS
+SELECT
+    m.menu_id,
+    m.cafeteria_id,
+    m.menu_name,
+    c.category_name,
+    m.price,
+    m.cooking_minutes,
+    m.is_active
+FROM menu_item m
+JOIN menu_category c ON m.category_id = c.category_id;
+
+DROP TRIGGER IF EXISTS trg_food_order_ticket;
+DELIMITER //
+CREATE TRIGGER trg_food_order_ticket
+BEFORE INSERT ON food_order
+FOR EACH ROW
+BEGIN
+    DECLARE next_ticket INT;
+    SELECT COALESCE(MAX(ticket_number), 100) + 1 INTO next_ticket
+    FROM food_order
+    WHERE cafeteria_id = NEW.cafeteria_id
+      AND DATE(created_at) = CURDATE();
+    SET NEW.ticket_number = next_ticket;
+END//
+DELIMITER ;
