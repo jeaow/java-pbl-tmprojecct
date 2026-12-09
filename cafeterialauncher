@@ -1,0 +1,71 @@
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import java.awt.*;
+
+public class CafeteriaLauncher extends JFrame {
+
+    public CafeteriaLauncher() {
+        setTitle("선문대 학식 키오스크 통합 런처");
+        setSize(420, 320);
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setLocationRelativeTo(null);
+        setLayout(new BorderLayout(10, 10));
+
+        JPanel header = new JPanel(new BorderLayout());
+        header.setBackground(new Color(25, 45, 85));
+        header.setBorder(new EmptyBorder(16, 16, 16, 16));
+        JLabel title = new JLabel("선문 학식 통합 시스템 실행", JLabel.CENTER);
+        title.setForeground(Color.WHITE);
+        title.setFont(new Font("SansSerif", Font.BOLD, 18));
+        header.add(title, BorderLayout.CENTER);
+        add(header, BorderLayout.NORTH);
+
+        JPanel btnPanel = new JPanel(new GridLayout(3, 1, 10, 10));
+        btnPanel.setBorder(new EmptyBorder(16, 24, 20, 24));
+
+        JButton btnBoth = new JButton("고객용 + 직원용 동시 실행 (실시간 연동 테스트)");
+        btnBoth.setFont(new Font("SansSerif", Font.BOLD, 14));
+        btnBoth.setBackground(new Color(40, 150, 75));
+        btnBoth.setForeground(Color.WHITE);
+        btnBoth.setFocusPainted(false);
+
+        JButton btnCustomer = new JButton("고객용 모바일 키오스크만 실행");
+        btnCustomer.setFont(new Font("SansSerif", Font.BOLD, 14));
+        btnCustomer.setBackground(new Color(45, 115, 220));
+        btnCustomer.setForeground(Color.WHITE);
+        btnCustomer.setFocusPainted(false);
+
+        JButton btnStaff = new JButton("직원용 주방 · POS 시스템만 실행");
+        btnStaff.setFont(new Font("SansSerif", Font.BOLD, 14));
+        btnStaff.setFocusPainted(false);
+
+        btnBoth.addActionListener(e -> launchBoth());
+        btnCustomer.addActionListener(e -> new MobileCafeteriaApp());
+        btnStaff.addActionListener(e -> new StaffCafeteriaApp());
+
+        btnPanel.add(btnBoth);
+        btnPanel.add(btnCustomer);
+        btnPanel.add(btnStaff);
+        add(btnPanel, BorderLayout.CENTER);
+
+        setVisible(true);
+    }
+
+    private void launchBoth() {
+        MobileCafeteriaApp customerApp = new MobileCafeteriaApp();
+        StaffCafeteriaApp staffApp = new StaffCafeteriaApp();
+
+        // 두 창이 겹치지 않도록 좌우로 배치
+        Dimension screen = Toolkit.getDefaultToolkit().getScreenSize();
+        int totalWidth = customerApp.getWidth() + staffApp.getWidth() + 20;
+        int startX = Math.max(10, (screen.width - totalWidth) / 2);
+        int startY = Math.max(30, (screen.height - staffApp.getHeight()) / 2);
+
+        customerApp.setLocation(startX, startY);
+        staffApp.setLocation(startX + customerApp.getWidth() + 20, startY);
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(CafeteriaLauncher::new);
+    }
+}
