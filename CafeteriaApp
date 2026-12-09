@@ -1,14 +1,21 @@
+import java.awt.*;
 import java.sql.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.Date;
-import javax.swing.JLabel;
+import java.util.List;
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import javax.swing.table.DefaultTableModel;
 
+// ==========================================
+// 1. DB 설정 (트리거 생성을 위한 allowMultiQueries=true 추가)
+// ==========================================
 class DBConfig {
     static final String SERVER_URL = System.getenv().getOrDefault("DB_SERVER_URL",
-            "jdbc:mysql://localhost:3306/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
+            "jdbc:mysql://localhost:3306/?useSSL=false&allowPublicKeyRetrieval=true&allowMultiQueries=true&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
     static final String URL = System.getenv().getOrDefault("DB_URL",
-            "jdbc:mysql://localhost:3306/school_cafeteria?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
+            "jdbc:mysql://localhost:3306/school_cafeteria?useSSL=false&allowPublicKeyRetrieval=true&allowMultiQueries=true&serverTimezone=Asia/Seoul&characterEncoding=UTF-8");
     static final String USER = System.getenv().getOrDefault("DB_USER", "root");
     static final String PASSWORD = System.getenv().getOrDefault("DB_PASSWORD", "1234");
 
@@ -21,6 +28,9 @@ class DBConfig {
     }
 }
 
+// ==========================================
+// 2. 데이터 모델 클래스
+// ==========================================
 class MenuItemInfo {
     int id;
     String name;
@@ -48,10 +58,6 @@ class CafeteriaData {
     int congestionWeight;
     int currentWaitingTeams = 0;
     List<MenuItemInfo> menus = new ArrayList<>();
-
-    JLabel lblStatus;
-    JLabel lblWait;
-    JLabel lblTime;
 
     public CafeteriaData(int id, String name, int congestionWeight) {
         this.id = id;
@@ -113,6 +119,9 @@ class OrderSummary {
     }
 }
 
+// ==========================================
+// 3. 데이터베이스 및 오프라인 동기화 저장소
+// ==========================================
 class CafeteriaRepository {
     private static boolean offlineMode = false;
     private static boolean schemaInitialized = false;
@@ -120,8 +129,8 @@ class CafeteriaRepository {
 
     private static final List<CafeteriaData> MEMORY_CAFETERIAS = new ArrayList<>();
     private static final List<OrderSummary> MEMORY_ORDERS = new ArrayList<>();
+    private static final Map<Integer, Integer> MEMORY_TICKET_SEQ_MAP = new HashMap<>(); // 식당별 번호표 관리
     private static int memoryOrderSeq = 1;
-    private static int memoryTicketSeq = 101;
     private static int memoryMenuSeq = 100;
 
     static {
@@ -157,7 +166,6 @@ class CafeteriaRepository {
         MEMORY_CAFETERIAS.add(teacherHall);
     }
 
-    // MySQL 서버 접속 후 DB, 테이블, 뷰, 트리거, 기본 메뉴 자동 생성
     public static synchronized void ensureDatabaseReady() {
         if (schemaInitialized) return;
         try {
@@ -223,7 +231,6 @@ class CafeteriaRepository {
                         "  SET NEW.ticket_number = next_ticket; " +
                         "END");
 
-                // 초기 식당 및 메뉴가 비어있으면 기본 데이터 삽입
                 try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM cafeteria")) {
                     if (rs.next() && rs.getInt(1) == 0) {
                         seedInitialDatabaseData(con);
@@ -423,7 +430,9 @@ class CafeteriaRepository {
 
     private synchronized int createMemoryOrder(CafeteriaData cafeteria, Map<MenuItemInfo, Integer> cartItems, int total, String method) {
         int orderId = memoryOrderSeq++;
-        int ticketNo = memoryTicketSeq++;
+        int ticketNo = MEMORY_TICKET_SEQ_MAP.getOrDefault(cafeteria.id, 100) + 1;
+        MEMORY_TICKET_SEQ_MAP.put(cafeteria.id, ticketNo);
+
         List<String> itemTexts = new ArrayList<>();
         for (Map.Entry<MenuItemInfo, Integer> e : cartItems.entrySet()) {
             itemTexts.add(e.getKey().name + " x" + e.getValue());
@@ -446,7 +455,7 @@ class CafeteriaRepository {
                 int orderId = -1;
                 int ticket = -1;
                 try (PreparedStatement ps = con.prepareStatement(
-                        "SELECT order_id, ticket_number FROM food_order WHERE cafeteria_id=? AND order_status='WAITING' ORDER BY order_id LIMIT 1 FOR UPDATE")) {
+                        "SELECT order_id, ticket_number FROM food_order WHERE cafeteria_id=? AND order_status='WAITING' AND DATE(created_at)=CURDATE() ORDER BY order_id LIMIT 1 FOR UPDATE")) {
                     ps.setInt(1, cafeteriaId);
                     try (ResultSet rs = ps.executeQuery()) {
                         if (rs.next()) {
@@ -506,6 +515,7 @@ class CafeteriaRepository {
         }
     }
 
+    // ONLY_FULL_GROUP_BY 호환 및 당일 날짜 조건 추가
     public List<OrderSummary> getActiveOrders(int cafeteriaId) throws SQLException {
         if (offlineMode) {
             return getActiveMemoryOrders(cafeteriaId);
@@ -518,8 +528,8 @@ class CafeteriaRepository {
                      "FROM food_order o " +
                      "LEFT JOIN food_order_item oi ON o.order_id = oi.order_id " +
                      "LEFT JOIN menu_item m ON oi.menu_id = m.menu_id " +
-                     "WHERE o.cafeteria_id = ? AND o.order_status IN ('WAITING', 'CALLED') " +
-                     "GROUP BY o.order_id " +
+                     "WHERE o.cafeteria_id = ? AND o.order_status IN ('WAITING', 'CALLED') AND DATE(o.created_at) = CURDATE() " +
+                     "GROUP BY o.order_id, o.cafeteria_id, o.ticket_number, o.total_amount, o.payment_method, o.order_status, o.created_at " +
                      "ORDER BY FIELD(o.order_status, 'CALLED', 'WAITING'), o.order_id ASC";
         try (Connection con = DBConfig.getConnection();
              PreparedStatement ps = con.prepareStatement(sql)) {
@@ -608,14 +618,14 @@ class CafeteriaRepository {
         int called = 0, waiting = 0;
         try (Connection con = DBConfig.getConnection()) {
             try (PreparedStatement ps = con.prepareStatement(
-                    "SELECT COALESCE(MAX(ticket_number), 0) FROM food_order WHERE cafeteria_id=? AND order_status='CALLED'")) {
+                    "SELECT COALESCE(MAX(ticket_number), 0) FROM food_order WHERE cafeteria_id=? AND order_status='CALLED' AND DATE(created_at)=CURDATE()")) {
                 ps.setInt(1, cafeteriaId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) called = rs.getInt(1);
                 }
             }
             try (PreparedStatement ps = con.prepareStatement(
-                    "SELECT COUNT(*) FROM food_order WHERE cafeteria_id=? AND order_status='WAITING'")) {
+                    "SELECT COUNT(*) FROM food_order WHERE cafeteria_id=? AND order_status='WAITING' AND DATE(created_at)=CURDATE()")) {
                 ps.setInt(1, cafeteriaId);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) waiting = rs.getInt(1);
@@ -639,7 +649,399 @@ class CafeteriaRepository {
         return new QueueSnapshot(called, waiting);
     }
 }
+
+// ==========================================
+// 4. 실행 진입점 및 Swing UI (키오스크 + 주방 관리자)
+// ==========================================
+public class CafeteriaApp extends JFrame {
+    private final CafeteriaRepository repo = new CafeteriaRepository();
+    private List<CafeteriaData> cafeterias;
+    private final Map<MenuItemInfo, Integer> cart = new LinkedHashMap<>();
+
+    // UI 컴포넌트
+    private JLabel lblModeBanner;
+    private JComboBox<CafeteriaData> cbCafeteriaKiosk;
+    private JLabel lblCongestionInfo;
+    private JLabel lblQueueStatus;
+    private DefaultListModel<MenuItemInfo> menuListModel;
+    private JList<MenuItemInfo> menuList;
+    private DefaultTableModel cartTableModel;
+    private JLabel lblTotalAmount;
+    private JComboBox<String> cbPaymentMethod;
+
+    // 관리자 탭 컴포넌트
+    private JComboBox<CafeteriaData> cbCafeteriaAdmin;
+    private DefaultTableModel orderTableModel;
+    private JTable orderTable;
+
+    public CafeteriaApp() {
+        setTitle("스마트 학식 키오스크 & 주방 관리 시스템");
+        setSize(950, 650);
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setLocationRelativeTo(null);
+
+        initUI();
+        loadCafeterias();
+        refreshAll();
+    }
+
+    private void initUI() {
+        setLayout(new BorderLayout());
+
+        // 상단 DB 연결 상태 배너
+        lblModeBanner = new JLabel("", SwingConstants.CENTER);
+        lblModeBanner.setOpaque(true);
+        lblModeBanner.setFont(new Font("맑은 고딕", Font.BOLD, 13));
+        lblModeBanner.setBorder(new EmptyBorder(6, 10, 6, 10));
+        add(lblModeBanner, BorderLayout.NORTH);
+
+        JTabbedPane tabbedPane = new JTabbedPane();
+        tabbedPane.setFont(new Font("맑은 고딕", Font.BOLD, 14));
+        tabbedPane.addTab("학생용 키오스크 (주문)", createKioskPanel());
+        tabbedPane.addTab("주방/관리자 (호출 및 메뉴관리)", createAdminPanel());
+
+        tabbedPane.addChangeListener(e -> refreshAll());
+        add(tabbedPane, BorderLayout.CENTER);
+    }
+
+    private JPanel createKioskPanel() {
+        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        panel.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        // 상단: 식당 선택 및 혼잡도/호출현황
+        JPanel topPanel = new JPanel(new GridLayout(2, 1, 5, 5));
+        JPanel selectRow = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        selectRow.add(new JLabel("식당 선택: "));
+        cbCafeteriaKiosk = new JComboBox<>();
+        cbCafeteriaKiosk.addActionListener(e -> {
+            cart.clear();
+            updateCartUI();
+            updateMenuList();
+            updateQueueAndCongestion();
+        });
+        selectRow.add(cbCafeteriaKiosk);
+
+        lblCongestionInfo = new JLabel("혼잡도: -");
+        lblCongestionInfo.setFont(new Font("맑은 고딕", Font.BOLD, 13));
+        lblCongestionInfo.setForeground(new Color(0, 102, 204));
+        selectRow.add(Box.createHorizontalStrut(20));
+        selectRow.add(lblCongestionInfo);
+
+        lblQueueStatus = new JLabel("현재 호출번호: - | 대기 팀: 0팀");
+        lblQueueStatus.setFont(new Font("맑은 고딕", Font.BOLD, 14));
+        lblQueueStatus.setForeground(new Color(204, 51, 0));
+
+        topPanel.add(selectRow);
+        topPanel.add(lblQueueStatus);
+        panel.add(topPanel, BorderLayout.NORTH);
+
+        // 중앙: 좌측 메뉴 목록 / 우측 장바구니
+        JSplitPane splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
+        splitPane.setResizeWeight(0.5);
+
+        // 좌측 메뉴 패널
+        JPanel leftPanel = new JPanel(new BorderLayout(5, 5));
+        leftPanel.setBorder(BorderFactory.createTitledBorder("메뉴 목록 (더블클릭 또는 버튼으로 담기)"));
+        menuListModel = new DefaultListModel<>();
+        menuList = new JList<>(menuListModel);
+        menuList.setFont(new Font("맑은 고딕", Font.PLAIN, 13));
+        menuList.addMouseListener(new java.awt.event.MouseAdapter() {
+            public void mouseClicked(java.awt.event.MouseEvent evt) {
+                if (evt.getClickCount() == 2) addSelectedMenuToCart();
+            }
+        });
+        leftPanel.add(new JScrollPane(menuList), BorderLayout.CENTER);
+
+        JButton btnAddCart = new JButton("선택 메뉴 장바구니 담기");
+        btnAddCart.addActionListener(e -> addSelectedMenuToCart());
+        leftPanel.add(btnAddCart, BorderLayout.SOUTH);
+
+        // 우측 장바구니 패널
+        JPanel rightPanel = new JPanel(new BorderLayout(5, 5));
+        rightPanel.setBorder(BorderFactory.createTitledBorder("장바구니"));
+        cartTableModel = new DefaultTableModel(new String[]{"메뉴명", "수량", "금액"}, 0) {
+            public boolean isCellEditable(int row, int column) { return false; }
+        };
+        JTable cartTable = new JTable(cartTableModel);
+        rightPanel.add(new JScrollPane(cartTable), BorderLayout.CENTER);
+
+        JPanel checkoutPanel = new JPanel(new GridLayout(3, 1, 5, 5));
+        lblTotalAmount = new JLabel("총 결제금액: 0원", SwingConstants.RIGHT);
+        lblTotalAmount.setFont(new Font("맑은 고딕", Font.BOLD, 16));
+
+        JPanel payRow = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        payRow.add(new JLabel("결제수단: "));
+        cbPaymentMethod = new JComboBox<>(new String[]{"신용/체크카드", "삼성페이/애플페이", "카카오페이", "학생증 포인트"});
+        payRow.add(cbPaymentMethod);
+
+        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        JButton btnClearCart = new JButton("비우기");
+        btnClearCart.addActionListener(e -> {
+            cart.clear();
+            updateCartUI();
+        });
+        JButton btnOrder = new JButton("결제 및 번호표 발급");
+        btnOrder.setBackground(new Color(40, 167, 69));
+        btnOrder.setForeground(Color.WHITE);
+        btnOrder.setFont(new Font("맑은 고딕", Font.BOLD, 13));
+        btnOrder.addActionListener(e -> processOrder());
+
+        btnRow.add(btnClearCart);
+        btnRow.add(btnOrder);
+
+        checkoutPanel.add(lblTotalAmount);
+        checkoutPanel.add(payRow);
+        checkoutPanel.add(btnRow);
+        rightPanel.add(checkoutPanel, BorderLayout.SOUTH);
+
+        splitPane.setLeftComponent(leftPanel);
+        splitPane.setRightComponent(rightPanel);
+        panel.add(splitPane, BorderLayout.CENTER);
+
+        return panel;
+    }
+
+    private JPanel createAdminPanel() {
+        JPanel panel = new JPanel(new BorderLayout(10, 10));
+        panel.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        JPanel topPanel = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        topPanel.add(new JLabel("관리 식당 선택: "));
+        cbCafeteriaAdmin = new JComboBox<>();
+        cbCafeteriaAdmin.addActionListener(e -> refreshAdminOrders());
+        topPanel.add(cbCafeteriaAdmin);
+
+        JButton btnRefresh = new JButton("새로고침");
+        btnRefresh.addActionListener(e -> refreshAdminOrders());
+        topPanel.add(btnRefresh);
+
+        JButton btnAddMenuDialog = new JButton("+ 새 메뉴 등록");
+        btnAddMenuDialog.addActionListener(e -> showAddMenuDialog());
+        topPanel.add(btnAddMenuDialog);
+
+        panel.add(topPanel, BorderLayout.NORTH);
+
+        orderTableModel = new DefaultTableModel(
+                new String[]{"주문ID", "대기번호", "상태", "주문내역", "결제금액", "결제수단", "주문시간"}, 0) {
+            public boolean isCellEditable(int row, int column) { return false; }
+        };
+        orderTable = new JTable(orderTableModel);
+        orderTable.setRowHeight(25);
+        panel.add(new JScrollPane(orderTable), BorderLayout.CENTER);
+
+        JPanel bottomPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        JButton btnCallNext = new JButton("다음 대기번호 호출 (WAITING -> CALLED)");
+        btnCallNext.setBackground(new Color(0, 123, 255));
+        btnCallNext.setForeground(Color.WHITE);
+        btnCallNext.addActionListener(e -> callNextTicket());
+
+        JButton btnComplete = new JButton("선택 주문 수령완료 (COMPLETED)");
+        btnComplete.addActionListener(e -> completeSelectedOrder());
+
+        bottomPanel.add(btnCallNext);
+        bottomPanel.add(btnComplete);
+        panel.add(bottomPanel, BorderLayout.SOUTH);
+
+        return panel;
+    }
+
+    private void loadCafeterias() {
+        cafeterias = repo.getCafeterias();
+        cbCafeteriaKiosk.removeAllItems();
+        cbCafeteriaAdmin.removeAllItems();
+        for (CafeteriaData c : cafeterias) {
+            cbCafeteriaKiosk.addItem(c);
+            cbCafeteriaAdmin.addItem(c);
         }
-        return new QueueSnapshot(called, waiting);
+    }
+
+    private void refreshAll() {
+        if (repo.isOfflineMode()) {
+            lblModeBanner.setText("● 로컬 메모리 동기화 모드 실행 중 (MySQL 미연결: " + repo.getLastDbError() + ")");
+            lblModeBanner.setBackground(new Color(255, 243, 205));
+            lblModeBanner.setForeground(new Color(133, 100, 4));
+        } else {
+            lblModeBanner.setText("● MySQL 데이터베이스 정상 연결됨 (school_cafeteria)");
+            lblModeBanner.setBackground(new Color(212, 237, 218));
+            lblModeBanner.setForeground(new Color(21, 87, 36));
+        }
+        updateMenuList();
+        updateQueueAndCongestion();
+        refreshAdminOrders();
+    }
+
+    private void updateMenuList() {
+        menuListModel.clear();
+        CafeteriaData selected = (CafeteriaData) cbCafeteriaKiosk.getSelectedItem();
+        if (selected != null) {
+            for (MenuItemInfo m : selected.menus) {
+                menuListModel.addElement(m);
+            }
+        }
+    }
+
+    private void updateQueueAndCongestion() {
+        CafeteriaData selected = (CafeteriaData) cbCafeteriaKiosk.getSelectedItem();
+        if (selected == null) return;
+        try {
+            QueueSnapshot snap = repo.getQueueSnapshot(selected.id);
+            selected.currentWaitingTeams = snap.waitingCount;
+            lblCongestionInfo.setText(String.format("혼잡도: %s (예상 %d분)",
+                    selected.getCongestionText(), selected.getEstimatedMinutes()));
+            lblQueueStatus.setText(String.format("최근 호출번호: %s | 현재 대기 팀: %d팀",
+                    snap.calledNumber == 0 ? "없음" : snap.calledNumber + "번", snap.waitingCount));
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "대기 현황 조회 실패: " + ex.getMessage());
+        }
+    }
+
+    private void addSelectedMenuToCart() {
+        MenuItemInfo selected = menuList.getSelectedValue();
+        if (selected == null) {
+            JOptionPane.showMessageDialog(this, "메뉴를 먼저 선택해주세요.");
+            return;
+        }
+        cart.put(selected, cart.getOrDefault(selected, 0) + 1);
+        updateCartUI();
+    }
+
+    private void updateCartUI() {
+        cartTableModel.setRowCount(0);
+        int total = 0;
+        for (Map.Entry<MenuItemInfo, Integer> entry : cart.entrySet()) {
+            MenuItemInfo m = entry.getKey();
+            int qty = entry.getValue();
+            int sub = m.price * qty;
+            total += sub;
+            cartTableModel.addRow(new Object[]{m.name, qty + "개", String.format("%,d원", sub)});
+        }
+        lblTotalAmount.setText(String.format("총 결제금액: %,d원", total));
+    }
+
+    private void processOrder() {
+        CafeteriaData caf = (CafeteriaData) cbCafeteriaKiosk.getSelectedItem();
+        if (caf == null || cart.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "장바구니에 메뉴를 담아주세요.");
+            return;
+        }
+        int total = 0;
+        for (Map.Entry<MenuItemInfo, Integer> e : cart.entrySet()) {
+            total += e.getKey().price * e.getValue();
+        }
+        String method = (String) cbPaymentMethod.getSelectedItem();
+
+        try {
+            int ticket = repo.createOrder(caf, cart, total, method);
+            JOptionPane.showMessageDialog(this,
+                    String.format("[%s]\n결제가 완료되었습니다!\n발급된 대기번호: %d번", caf.name, ticket),
+                    "주문 완료", JOptionPane.INFORMATION_MESSAGE);
+            cart.clear();
+            updateCartUI();
+            refreshAll();
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "주문 처리 중 오류 발생: " + ex.getMessage(), "오류", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void refreshAdminOrders() {
+        orderTableModel.setRowCount(0);
+        CafeteriaData caf = (CafeteriaData) cbCafeteriaAdmin.getSelectedItem();
+        if (caf == null) return;
+        try {
+            List<OrderSummary> orders = repo.getActiveOrders(caf.id);
+            for (OrderSummary o : orders) {
+                orderTableModel.addRow(new Object[]{
+                        o.orderId, o.ticketNumber + "번", o.status, o.menuSummary,
+                        String.format("%,d원", o.totalAmount), o.paymentMethod, o.createdAt
+                });
+            }
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "주문 목록 조회 실패: " + ex.getMessage());
+        }
+    }
+
+    private void callNextTicket() {
+        CafeteriaData caf = (CafeteriaData) cbCafeteriaAdmin.getSelectedItem();
+        if (caf == null) return;
+        try {
+            Integer called = repo.callNext(caf.id);
+            if (called == null) {
+                JOptionPane.showMessageDialog(this, "호출할 대기 주문이 없습니다.");
+            } else {
+                JOptionPane.showMessageDialog(this, called + "번 손님을 호출했습니다!");
+                refreshAll();
+            }
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "호출 오류: " + ex.getMessage());
+        }
+    }
+
+    private void completeSelectedOrder() {
+        int row = orderTable.getSelectedRow();
+        if (row < 0) {
+            JOptionPane.showMessageDialog(this, "완료 처리할 주문을 테이블에서 선택해주세요.");
+            return;
+        }
+        int orderId = (int) orderTableModel.getValueAt(row, 0);
+        try {
+            repo.completeOrder(orderId);
+            refreshAll();
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "완료 처리 오류: " + ex.getMessage());
+        }
+    }
+
+    private void showAddMenuDialog() {
+        CafeteriaData caf = (CafeteriaData) cbCafeteriaAdmin.getSelectedItem();
+        if (caf == null) return;
+
+        JTextField tfCategory = new JTextField("한식");
+        JTextField tfName = new JTextField();
+        JTextField tfPrice = new JTextField("7000");
+        JTextField tfCooking = new JTextField("5");
+
+        Object[] message = {
+                "식당: " + caf.name,
+                "카테고리:", tfCategory,
+                "메뉴명:", tfName,
+                "가격(원):", tfPrice,
+                "조리시간(분):", tfCooking
+        };
+
+        int option = JOptionPane.showConfirmDialog(this, message, "새 메뉴 등록", JOptionPane.OK_CANCEL_OPTION);
+        if (option == JOptionPane.OK_OPTION) {
+            try {
+                String cat = tfCategory.getText().trim();
+                String name = tfName.getText().trim();
+                int price = Integer.parseInt(tfPrice.getText().trim());
+                int cooking = Integer.parseInt(tfCooking.getText().trim());
+
+                if (cat.isEmpty() || name.isEmpty()) {
+                    JOptionPane.showMessageDialog(this, "카테고리와 메뉴명을 입력하세요.");
+                    return;
+                }
+                repo.addMenu(caf.id, cat, name, price, cooking);
+                int prevKioskIdx = cbCafeteriaKiosk.getSelectedIndex();
+                int prevAdminIdx = cbCafeteriaAdmin.getSelectedIndex();
+                loadCafeterias();
+                cbCafeteriaKiosk.setSelectedIndex(prevKioskIdx);
+                cbCafeteriaAdmin.setSelectedIndex(prevAdminIdx);
+                refreshAll();
+                JOptionPane.showMessageDialog(this, "메뉴가 추가되었습니다.");
+            } catch (NumberFormatException nfe) {
+                JOptionPane.showMessageDialog(this, "가격과 조리시간은 숫자로 입력해야 합니다.");
+            } catch (SQLException ex) {
+                JOptionPane.showMessageDialog(this, "메뉴 추가 오류: " + ex.getMessage());
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            try {
+                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+            } catch (Exception ignored) {}
+            new CafeteriaApp().setVisible(true);
+        });
     }
 }
