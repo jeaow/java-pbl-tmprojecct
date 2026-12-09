@@ -1,0 +1,296 @@
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+
+public class StaffCafeteriaApp extends JFrame {
+    private static final Color NAVY = new Color(25, 45, 85);
+    private static final Color BG = new Color(245, 247, 250);
+
+    private final CafeteriaRepository repository = new CafeteriaRepository();
+    private final List<CafeteriaData> cafeterias = new ArrayList<>();
+
+    private JComboBox<CafeteriaData> cafeteriaCombo;
+    private JLabel calledNumberLabel;
+    private JLabel waitingCountLabel;
+    private JLabel statusLabel;
+
+    private DefaultTableModel orderTableModel;
+    private JTable orderTable;
+    private List<OrderSummary> currentOrders = new ArrayList<>();
+
+    public StaffCafeteriaApp() {
+        setTitle("선문 학식 직원용 주방 · 카운터 POS 시스템");
+        setSize(860, 620);
+        setMinimumSize(new Dimension(720, 520));
+        setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+        setLocationRelativeTo(null);
+
+        loadCafeterias();
+        buildUi();
+        refreshOrders();
+
+        // 2초마다 고객 키오스크에서 새로 들어온 주문 자동 갱신
+        javax.swing.Timer timer = new javax.swing.Timer(2000, e -> refreshOrders());
+        timer.start();
+
+        setVisible(true);
+    }
+
+    private void loadCafeterias() {
+        cafeterias.clear();
+        cafeterias.addAll(repository.getCafeterias());
+    }
+
+    private void buildUi() {
+        setLayout(new BorderLayout(10, 10));
+
+        JPanel header = new JPanel(new BorderLayout());
+        header.setBackground(NAVY);
+        header.setBorder(new EmptyBorder(14, 20, 14, 20));
+
+        JLabel title = new JLabel("선문 학식 직원용 주문 관리 · 번호 호출 시스템");
+        title.setForeground(Color.WHITE);
+        title.setFont(new Font("SansSerif", Font.BOLD, 20));
+
+        JButton btnMenuManage = new JButton("+ 메뉴 등록 관리");
+        btnMenuManage.setFocusPainted(false);
+        btnMenuManage.addActionListener(e -> openMenuManager());
+
+        header.add(title, BorderLayout.WEST);
+        header.add(btnMenuManage, BorderLayout.EAST);
+        add(header, BorderLayout.NORTH);
+
+        JPanel body = new JPanel(new BorderLayout(10, 10));
+        body.setBorder(new EmptyBorder(10, 16, 12, 16));
+        body.setBackground(BG);
+
+        JPanel topControl = new JPanel(new BorderLayout(10, 10));
+        topControl.setOpaque(false);
+
+        JPanel selectPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 5));
+        selectPanel.setOpaque(false);
+        selectPanel.add(new JLabel("담당 식당 선택:"));
+        cafeteriaCombo = new JComboBox<>(cafeterias.toArray(new CafeteriaData[0]));
+        cafeteriaCombo.setFont(new Font("SansSerif", Font.BOLD, 14));
+        cafeteriaCombo.addActionListener(e -> refreshOrders());
+        selectPanel.add(cafeteriaCombo);
+
+        JButton btnRefresh = new JButton("새로고침");
+        btnRefresh.addActionListener(e -> refreshOrders());
+        selectPanel.add(btnRefresh);
+
+        JPanel kpiPanel = new JPanel(new GridLayout(1, 2, 10, 0));
+        calledNumberLabel = createKpiLabel("현재 전광판 호출번호", "호출 전", new Color(200, 35, 35));
+        waitingCountLabel = createKpiLabel("조리 대기 팀 수", "0팀", new Color(30, 110, 210));
+        kpiPanel.add(calledNumberLabel);
+        kpiPanel.add(waitingCountLabel);
+
+        topControl.add(selectPanel, BorderLayout.NORTH);
+        topControl.add(kpiPanel, BorderLayout.CENTER);
+        body.add(topControl, BorderLayout.NORTH);
+
+        String[] cols = {"대기번호", "상태", "주문 메뉴 내역", "결제금액", "결제수단", "주문시각"};
+        orderTableModel = new DefaultTableModel(cols, 0) {
+            @Override
+            public boolean isCellEditable(int row, int column) {
+                return false;
+            }
+        };
+        orderTable = new JTable(orderTableModel);
+        orderTable.setRowHeight(32);
+        orderTable.setFont(new Font("SansSerif", Font.PLAIN, 14));
+        orderTable.getTableHeader().setFont(new Font("SansSerif", Font.BOLD, 14));
+
+        orderTable.getColumnModel().getColumn(0).setPreferredWidth(80);
+        orderTable.getColumnModel().getColumn(1).setPreferredWidth(90);
+        orderTable.getColumnModel().getColumn(2).setPreferredWidth(280);
+        orderTable.getColumnModel().getColumn(3).setPreferredWidth(100);
+        orderTable.getColumnModel().getColumn(4).setPreferredWidth(140);
+        orderTable.getColumnModel().getColumn(5).setPreferredWidth(90);
+
+        JScrollPane scrollPane = new JScrollPane(orderTable);
+        scrollPane.setBorder(BorderFactory.createTitledBorder("실시간 주문 대기 및 호출 목록 (2초마다 자동 동기화)"));
+        body.add(scrollPane, BorderLayout.CENTER);
+
+        JPanel bottomAction = new JPanel(new BorderLayout(8, 8));
+        bottomAction.setOpaque(false);
+
+        JPanel btnRow = new JPanel(new GridLayout(1, 2, 12, 0));
+        JButton btnCallNext = new JButton("📢 다음 대기번호 호출하기 (WAITING → CALLED)");
+        btnCallNext.setFont(new Font("SansSerif", Font.BOLD, 16));
+        btnCallNext.setBackground(new Color(220, 65, 55));
+        btnCallNext.setForeground(Color.WHITE);
+        btnCallNext.setPreferredSize(new Dimension(0, 50));
+        btnCallNext.addActionListener(e -> callNextOrder());
+
+        JButton btnComplete = new JButton("✅ 선택 주문 수령 완료 처리 (COMPLETED)");
+        btnComplete.setFont(new Font("SansSerif", Font.BOLD, 16));
+        btnComplete.setBackground(new Color(40, 150, 75));
+        btnComplete.setForeground(Color.WHITE);
+        btnComplete.setPreferredSize(new Dimension(0, 50));
+        btnComplete.addActionListener(e -> completeSelectedOrder());
+
+        btnRow.add(btnCallNext);
+        btnRow.add(btnComplete);
+
+        statusLabel = new JLabel("대기 중...", JLabel.RIGHT);
+        bottomAction.add(btnRow, BorderLayout.CENTER);
+        bottomAction.add(statusLabel, BorderLayout.SOUTH);
+
+        body.add(bottomAction, BorderLayout.SOUTH);
+        add(body, BorderLayout.CENTER);
+    }
+
+    private JLabel createKpiLabel(String title, String value, Color valueColor) {
+        String hex = String.format("#%02x%02x%02x", valueColor.getRed(), valueColor.getGreen(), valueColor.getBlue());
+        JLabel label = new JLabel("<html><div style='text-align:center'><b>" + title +
+                "</b><br><span style='font-size:22pt;color:" + hex + "'>" + value +
+                "</span></div></html>", JLabel.CENTER);
+        label.setOpaque(true);
+        label.setBackground(Color.WHITE);
+        label.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(new Color(210, 220, 235)),
+                new EmptyBorder(10, 5, 10, 5)
+        ));
+        return label;
+    }
+
+    private CafeteriaData selectedCafeteria() {
+        return (CafeteriaData) cafeteriaCombo.getSelectedItem();
+    }
+
+    private void refreshOrders() {
+        CafeteriaData c = selectedCafeteria();
+        if (c == null) return;
+
+        int selectedRow = orderTable.getSelectedRow();
+        int selectedOrderId = (selectedRow >= 0 && selectedRow < currentOrders.size())
+                ? currentOrders.get(selectedRow).orderId : -1;
+
+        try {
+            QueueSnapshot snap = repository.getQueueSnapshot(c.id);
+            calledNumberLabel.setText("<html><div style='text-align:center'><b>현재 전광판 호출번호</b><br>" +
+                    "<span style='font-size:22pt;color:#c82323'>" +
+                    (snap.calledNumber == 0 ? "호출 전" : snap.calledNumber + "번") + "</span></div></html>");
+            waitingCountLabel.setText("<html><div style='text-align:center'><b>조리 대기 팀 수</b><br>" +
+                    "<span style='font-size:22pt;color:#1e6ed2'>" + snap.waitingCount + "팀</span></div></html>");
+
+            currentOrders = repository.getActiveOrders(c.id);
+            orderTableModel.setRowCount(0);
+
+            int restoreRow = -1;
+            for (int i = 0; i < currentOrders.size(); i++) {
+                OrderSummary o = currentOrders.get(i);
+                String statusKr = "CALLED".equals(o.status) ? "🔔 호출됨" : "⏳ 조리대기";
+                orderTableModel.addRow(new Object[]{
+                        o.ticketNumber + "번",
+                        statusKr,
+                        o.menuSummary,
+                        String.format("%,d원", o.totalAmount),
+                        o.paymentMethod,
+                        o.createdAt
+                });
+                if (o.orderId == selectedOrderId) restoreRow = i;
+            }
+
+            if (restoreRow >= 0) {
+                orderTable.setRowSelectionInterval(restoreRow, restoreRow);
+            }
+
+            String modeText = repository.isOfflineMode() ? "[로컬 동기화 모드] " : "[DB 연동 모드] ";
+            statusLabel.setText(modeText + "최근 동기화: " + new SimpleDateFormat("HH:mm:ss").format(new Date()));
+        } catch (Exception ex) {
+            statusLabel.setText("조회 오류: " + ex.getMessage());
+        }
+    }
+
+    private void callNextOrder() {
+        CafeteriaData c = selectedCafeteria();
+        if (c == null) return;
+        try {
+            Integer called = repository.callNext(c.id);
+            if (called == null) {
+                JOptionPane.showMessageDialog(this, "현재 호출할 대기 주문이 없습니다.");
+            } else {
+                refreshOrders();
+                JOptionPane.showMessageDialog(this,
+                        "[" + c.name + "] " + called + "번 고객을 호출했습니다!\n(고객 화면 전광판에도 즉시 반영됩니다.)",
+                        "호출 완료", JOptionPane.INFORMATION_MESSAGE);
+            }
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "호출 처리 실패: " + ex.getMessage(), "오류", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void completeSelectedOrder() {
+        int row = orderTable.getSelectedRow();
+        if (row < 0 || row >= currentOrders.size()) {
+            JOptionPane.showMessageDialog(this, "목록에서 수령 완료할 주문을 먼저 선택해주세요.");
+            return;
+        }
+        OrderSummary target = currentOrders.get(row);
+        try {
+            repository.completeOrder(target.orderId);
+            refreshOrders();
+            JOptionPane.showMessageDialog(this, target.ticketNumber + "번 주문이 수령 완료 처리되었습니다.");
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "완료 처리 실패: " + ex.getMessage(), "오류", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void openMenuManager() {
+        JDialog dialog = new JDialog(this, "식당 신규 메뉴 등록", true);
+        dialog.setSize(450, 340);
+        dialog.setLocationRelativeTo(this);
+        dialog.setLayout(new BorderLayout(8, 8));
+
+        JPanel form = new JPanel(new GridLayout(5, 2, 8, 8));
+        form.setBorder(new EmptyBorder(14, 14, 8, 14));
+
+        JComboBox<CafeteriaData> restaurant = new JComboBox<>(cafeterias.toArray(new CafeteriaData[0]));
+        JTextField category = new JTextField();
+        JTextField name = new JTextField();
+        JTextField price = new JTextField();
+        JTextField cooking = new JTextField("5");
+
+        form.add(new JLabel("식당 선택")); form.add(restaurant);
+        form.add(new JLabel("카테고리 (한식/양식 등)")); form.add(category);
+        form.add(new JLabel("메뉴명")); form.add(name);
+        form.add(new JLabel("가격(원)")); form.add(price);
+        form.add(new JLabel("예상 조리시간(분)")); form.add(cooking);
+
+        JButton btnAdd = new JButton("메뉴 추가");
+        btnAdd.setBackground(new Color(45, 115, 220));
+        btnAdd.setForeground(Color.WHITE);
+        btnAdd.addActionListener(e -> {
+            try {
+                CafeteriaData c = (CafeteriaData) restaurant.getSelectedItem();
+                if (c == null || category.getText().trim().isEmpty() || name.getText().trim().isEmpty()) {
+                    throw new IllegalArgumentException("식당, 카테고리, 메뉴명을 모두 입력하세요.");
+                }
+                int p = Integer.parseInt(price.getText().trim());
+                int t = Integer.parseInt(cooking.getText().trim());
+                if (p <= 0 || t <= 0) throw new IllegalArgumentException("가격과 조리시간은 1 이상이어야 합니다.");
+
+                repository.addMenu(c.id, category.getText().trim(), name.getText().trim(), p, t);
+                JOptionPane.showMessageDialog(dialog, "새 메뉴가 등록되었습니다.\n고객 앱에서 메뉴 주문 화면 진입 시 즉시 반영됩니다.");
+                dialog.dispose();
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(dialog, ex.getMessage(), "입력 오류", JOptionPane.ERROR_MESSAGE);
+            }
+        });
+
+        dialog.add(form, BorderLayout.CENTER);
+        dialog.add(btnAdd, BorderLayout.SOUTH);
+        dialog.setVisible(true);
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(StaffCafeteriaApp::new);
+    }
+}
